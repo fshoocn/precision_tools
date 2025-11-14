@@ -137,22 +137,28 @@ bool PrecisionSleep::sleep(double milliseconds) {
 
     int64_t targetTicks = startTicks + static_cast<int64_t>(milliseconds * performanceFrequency / 1000.0);
 
-    // 混合策略：小于1ms完全自旋，大于等于1ms使用系统等待+自旋
-    if (milliseconds < 1.0) {
-        // 小于1ms，纯自旋
+    // 自适应混合策略：短时间纯自旋，长时间采用“系统等待 + 最后自旋”两段式
+    if (milliseconds < 0.8) {
+        // 小于 ~0.8ms，纯自旋
     } else {
-        // 大于等于1ms，先进行系统等待
-        // 我们等待 N-1 ms，然后为最后一个ms自旋，以获得更高精度
-        double waitTimeMs = milliseconds - 1.0;
-        if (waitTimeMs > 0) {
+        // 根据总等待时间自适应自旋窗口，避免长时间自旋占用过多 CPU
+        double spinWindowMs;
+        if (milliseconds <= 5.0) {
+            spinWindowMs = 0.8;   // 短周期任务，保留较大的自旋窗口
+        } else if (milliseconds <= 20.0) {
+            spinWindowMs = 0.5;   // 中等周期
+        } else {
+            spinWindowMs = 0.3;   // 长周期，减少自旋占比
+        }
+
+        double firstWaitMs = milliseconds - spinWindowMs;
+        if (firstWaitMs > 0.0) {
             LARGE_INTEGER dueTime;
-            // dueTime为负值，表示相对时间，单位为100纳秒
-            dueTime.QuadPart = -static_cast<int64_t>(waitTimeMs * 10000.0);
+            dueTime.QuadPart = -static_cast<int64_t>(firstWaitMs * 10000.0); // 100ns 单位
 
             if (!SetWaitableTimer(threadTimerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
                 std::cerr << "Error: SetWaitableTimer failed with code " << GetLastError() << std::endl;
             } else {
-                // 等待定时器触发
                 WaitForSingleObject(threadTimerHandle, INFINITE);
             }
         }
@@ -167,7 +173,7 @@ bool PrecisionSleep::sleep(double milliseconds) {
         if (currentCounter.QuadPart >= targetTicks) {
             break;
         }
-        // 纯自旋，不再使用 _mm_pause()
+        _mm_pause(); // 使用 _mm_pause() 提高自旋等待效率
     }
 
     return true;

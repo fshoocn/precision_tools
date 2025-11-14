@@ -38,6 +38,8 @@ def _find_dll(dll_name: str = "PrecisionSleep.dll") -> Optional[Path]:
         "cmake-build-release-visual-studio-amd64",
         "out/build/x64-release",
         "out/build/x64-debug",
+        # 当前precision_tools.py文件所在目录
+        Path(__file__).parent   
     ]
 
     for base_path in search_paths:
@@ -302,87 +304,584 @@ class PrecisionSleep:
 # 用法示例
 if __name__ == "__main__":
     import pprint
+    import statistics
+    from contextlib import contextmanager
 
-    print("--- 测试 PrecisionSleep ---")
-    try:
-        with PrecisionSleep() as ps:
-            print("睡眠 50.5ms...")
-            start = time.perf_counter()
-            ps.sleep(50.5)
-            end = time.perf_counter()
-            print(f"实际睡眠时间: {(end - start) * 1000:.2f}ms")
-            print("PrecisionSleep 测试成功。")
-    except (FileNotFoundError, RuntimeError) as e:
-        print(f"PrecisionSleep 测试期间出错: {e}")
+    def run_accuracy_test(
+        test_func: Callable[[float], None],
+        delay_ms: float,
+        iterations: int,
+    ):
+        """
+        通用测试函数，用于测量和报告定时函数的准确性。
 
-    print("\n" + "="*40 + "\n")
+        :param test_func: 要测试的函数，接受一个毫秒为单位的延迟参数。
+        :param delay_ms: 目标延迟时间（毫秒）。
+        :param iterations: 测试迭代次数。
+        """
+        errors = []
+        total_time_start = time.perf_counter()
 
-    print("--- 测试 ScheduledExecutor ---")
-    try:
-        with ScheduledExecutor(thread_pool_size=2) as executor:
-            print(f"执行器已创建，包含 {executor.get_thread_pool_size()} 个线程。")
+        for i in range(iterations):
+            start_time = time.perf_counter()
+            test_func(delay_ms)
+            end_time = time.perf_counter()
 
-            # 测试一次性任务 - 带任务ID和用户数据
-            event1 = threading.Event()
-            def delayed_task(task_id, user_data):
-                print(f"--- 延迟任务已执行 (任务ID: {task_id}) ---")
-                print("接收到的用户数据:")
-                pprint.pprint(user_data)
-                print("-" * 20)
-                event1.set()
+            actual_duration = (end_time - start_time) * 1000
+            error = actual_duration - delay_ms
+            errors.append(error)
+            # 动态打印进度
+            if (i + 1) % (iterations // 10 or 1) == 0:
+                print(f"\r  进度: {i + 1}/{iterations} ({(i + 1) / iterations * 100:.0f}%)", end="")
 
-            print("调度一个一次性任务，在 100ms 后运行。")
-            executor.schedule(
-                delayed_task, 
-                100, 
-                user_data={
-                    "message": "Hello from one-shot task!",
-                    "details": {"source": "main_test", "type": 1}
-                }
-            )
+        total_time_end = time.perf_counter()
+        print("\r  测试完成。                                 ")
 
-            # 测试周期性任务 - 带任务ID和用户数据
-            counter = {"value": 0}
-            def periodic_task(task_id, user_data):
-                counter["value"] += 1
-                print(f"--- 周期性任务 #{counter['value']} (任务ID: {task_id}) ---")
-                print("接收到的用户数据:")
-                pprint.pprint(user_data)
-                print("-" * 20)
+        # 统计分析
+        total_duration_s = total_time_end - total_time_start
+        avg_error = statistics.mean(errors)
+        min_error = min(errors)
+        max_error = max(errors)
+        std_dev = statistics.stdev(errors)
 
+        # 创建精细化的误差分桶
+        # 1ms以内: 0~0.1, 0.1~0.2, ..., 0.9~1.0
+        # 1ms以上: 1~2, 2~3, 3~4, 4~5, >=5
+        bins = []
+        # 1ms以内，步进0.1ms
+        for i in range(10):
+            bins.append((i * 0.1, (i + 1) * 0.1))
+        # 1ms以上，步进1ms
+        for i in range(1, 5):
+            bins.append((i, i + 1))
+        
+        bin_counts = {f"{lower:.1f} ~ {upper:.1f}ms": 0 for lower, upper in bins}
+        bin_counts[">= 5.0ms"] = 0
+        
+        # 统计误差在1ms内的次数
+        within_1ms = 0
 
-            print("调度一个周期性任务，每 50ms 运行一次。")
-            periodic_task_id = executor.schedule_at_fixed_rate(
-                periodic_task, 0, 50,
-                user_data={"name": "周期任务", "interval": 50, "active": True}
-            )
-
-            # 等待一次性任务完成
-            event1.wait(timeout=0.5)
-            if not event1.is_set():
-                print("警告：一次性任务未及时运行。")
-
-            # 让周期性任务运行一会儿
-            print("让周期性任务运行约 220ms...")
-            time.sleep(0.22)
-
-            # 取消周期性任务
-            print(f"正在取消周期性任务 (ID: {periodic_task_id})...")
-            if executor.cancel_task(periodic_task_id):
-                print("周期性任务成功取消。")
-            else:
-                print("取消周期性任务失败（可能已经停止）。")
+        for error in errors:
+            abs_error = abs(error)
+            if abs_error < 1.0:
+                within_1ms += 1
             
-            # 验证它是否已停止
-            last_count = counter["value"]
-            time.sleep(0.2)
-            if counter["value"] == last_count:
-                print("周期性任务已确认停止。")
+            placed = False
+            for lower, upper in bins:
+                if lower <= abs_error < upper:
+                    bin_counts[f"{lower:.1f} ~ {upper:.1f}ms"] += 1
+                    placed = True
+                    break
+            if not placed:
+                bin_counts[">= 5.0ms"] += 1
+
+        # 打印报告
+        print("-" * 60)
+        print(f"测试报告: {delay_ms}ms, {iterations} 次迭代")
+        print(f"总耗时: {total_duration_s:.2f} 秒")
+        print(f"误差统计 (实际 - 目标):")
+        print(f"  - 平均值: {avg_error:+.4f} ms")
+        print(f"  - 最小值: {min_error:+.4f} ms")
+        print(f"  - 最大值: {max_error:+.4f} ms")
+        print(f"  - 标准差: {std_dev:.4f} ms")
+        print(f"\n误差在 1ms 以内: {within_1ms} 次 ({(within_1ms / iterations) * 100:.2f}%)")
+        print("\n误差分布 (绝对值):")
+        for bin_label, count in bin_counts.items():
+            if count > 0:  # 只显示有数据的分桶
+                print(f"  - {bin_label}: {count} 次 ({(count / iterations) * 100:.2f}%)")
+        print("-" * 60)
+
+
+    def test_precision_sleep_accuracy():
+        """测试 PrecisionSleep 的准确性。"""
+        print("\n" + "="*20 + " 开始测试 PrecisionSleep 准确性 " + "="*20)
+        try:
+            with PrecisionSleep():
+                test_cases = [
+                    (1, 10000),
+                    (3, 10000),
+                    (10, 10000),
+                    (20, 3000),
+                ]
+
+                for delay, iterations in test_cases:
+                    run_accuracy_test(PrecisionSleep.sleep, delay, iterations)
+
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"PrecisionSleep 测试期间出错: {e}")
+        print("\n" + "="*20 + " PrecisionSleep 准确性测试结束 " + "="*20)
+
+    def test_scheduled_executor_accuracy():
+        """测试 ScheduledExecutor 周期性任务的准确性。"""
+        print("\n" + "="*20 + " 开始测试 ScheduledExecutor 准确性 " + "="*20)
+        try:
+            with ScheduledExecutor(thread_pool_size=4) as executor:
+                test_cases = [
+                    (1, 10000),
+                    (3, 10000),
+                    (10, 10000),
+                    (20, 3000),
+                ]
+
+                for delay, iterations in test_cases:
+                    event = threading.Event()
+                    
+                    def task_wrapper(delay_ms):
+                        # 对于 executor，我们需要一个包装器来使用 event
+                        def periodic_task(task_id, user_data):
+                            event.set()
+                        
+                        task_id = executor.schedule_at_fixed_rate(periodic_task, delay_ms, delay_ms)
+                        event.wait() # 等待第一次触发
+                        executor.cancel_task(task_id)
+                        event.clear()
+
+                    run_accuracy_test(task_wrapper, delay, iterations)
+
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"ScheduledExecutor 测试期间出错: {e}")
+        print("\n" + "="*20 + " ScheduledExecutor 准确性测试结束 " + "="*20)
+
+    def test_scheduled_executor_features():
+        """测试 ScheduledExecutor 的核心功能。"""
+        print("\n" + "="*20 + " 开始测试 ScheduledExecutor 功能 " + "="*20)
+        try:
+            with ScheduledExecutor(thread_pool_size=2) as executor:
+                print(f"执行器已创建，包含 {executor.get_thread_pool_size()} 个线程。")
+
+                # 1. 测试一次性任务
+                print("\n--- 测试: 一次性任务 (schedule) ---")
+                one_shot_event = threading.Event()
+                user_data_received = {}
+                def one_shot_task(task_id, user_data):
+                    print(f"  一次性任务 {task_id} 已执行。")
+                    user_data_received.update(user_data)
+                    one_shot_event.set()
+
+                test_data = {"id": 1, "payload": "test"}
+                print("  调度一个 100ms 后执行的一次性任务...")
+                executor.schedule(one_shot_task, 100, user_data=test_data)
+                one_shot_event.wait(0.2)
+                if one_shot_event.is_set() and user_data_received == test_data:
+                    print("  [成功] 一次性任务按时执行并传递了正确的数据。")
+                else:
+                    print("  [失败] 一次性任务未按预期执行。")
+
+                # 2. 测试周期性任务和取消功能
+                print("\n--- 测试: 周期性任务和取消 (schedule_at_fixed_rate & cancel_task) ---")
+                periodic_counter = 0
+                def periodic_task_func(task_id, user_data):
+                    nonlocal periodic_counter
+                    periodic_counter += 1
+                    print(f"\r  周期性任务执行中... 第 {periodic_counter} 次", end="")
+
+                print("  调度一个每 50ms 执行一次的周期性任务...")
+                periodic_task_id = executor.schedule_at_fixed_rate(periodic_task_func, 0, 50)
+                
+                time.sleep(0.28)  # 让它运行大约 5-6 次
+                print("\n  正在取消周期性任务...")
+                executor.cancel_task(periodic_task_id)
+                
+                last_count = periodic_counter
+                time.sleep(0.2) # 等待以确认任务已停止
+                
+                if periodic_counter == last_count and last_count > 0:
+                    print(f"  [成功] 周期性任务已执行 {last_count} 次并成功停止。")
+                else:
+                    print(f"  [失败] 周期性任务未按预期停止。 (停止前: {last_count}, 停止后: {periodic_counter})")
+
+                # 3. 测试任务异常处理
+                print("\n--- 测试: 任务回调中发生异常 ---")
+                error_event = threading.Event()
+                def error_task(task_id, user_data):
+                    print("  错误任务已执行，即将抛出异常...")
+                    error_event.set()
+                    raise ValueError("这是一个预期的测试异常")
+
+                # 捕获并检查 stderr 可能很复杂，这里我们只确认任务被执行
+                executor.schedule(error_task, 50)
+                error_event.wait(0.1)
+                if error_event.is_set():
+                    print("  [成功] 抛出异常的任务已被执行。请检查控制台是否有错误输出。")
+                else:
+                    print("  [失败] 抛出异常的任务未执行。")
+                
+                # 等待一会，确保后台线程处理完异常
+                time.sleep(0.2)
+
+                # 4. 测试多线程并发调度
+                print("\n--- 测试: 多线程并发调度和取消 ---")
+                concurrent_counter = {"value": 0}
+                counter_lock = threading.Lock()
+                
+                def concurrent_task(task_id, user_data):
+                    with counter_lock:
+                        concurrent_counter["value"] += 1
+                
+                def concurrent_scheduler():
+                    """多个线程同时调度和取消任务"""
+                    task_ids = []
+                    for _ in range(10):
+                        tid = executor.schedule(concurrent_task, 10)
+                        task_ids.append(tid)
+                    # 取消一半的任务
+                    for tid in task_ids[:5]:
+                        executor.cancel_task(tid)
+                
+                threads = []
+                for _ in range(5):
+                    t = threading.Thread(target=concurrent_scheduler)
+                    threads.append(t)
+                    t.start()
+                
+                for t in threads:
+                    t.join()
+                
+                time.sleep(0.1)  # 等待任务执行
+                print(f"  [信息] 多线程并发调度完成，共执行了 {concurrent_counter['value']} 个任务")
+                print(f"  [成功] 多线程并发操作未导致崩溃")
+
+                # 5. 测试执行器关闭
+                print("\n--- 测试: 执行器关闭 ---")
+                print(f"  待处理任务数: {executor.get_pending_task_count()}")
+                print(f"  执行器是否关闭: {executor.is_shutdown()}")
+
+            print("  执行器上下文已退出。")
+            if executor.is_shutdown():
+                print("  [成功] 执行器在退出 with 块后已标记为关闭。")
             else:
-                print("警告：周期性任务未按预期停止。")
+                print("  [失败] 执行器在退出 with 块后未关闭。")
 
-        print("执行器已关闭。")
-        print("ScheduledExecutor 测试成功。")
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"ScheduledExecutor 功能测试期间出错: {e}")
+        print("\n" + "="*20 + " ScheduledExecutor 功能测试结束 " + "="*20)
 
-    except (FileNotFoundError, RuntimeError) as e:
-        print(f"ScheduledExecutor 测试期间出错: {e}")
+    def test_multithreaded_accuracy():
+        """测试多线程环境下的定时准确性。"""
+        print("\n" + "="*20 + " 开始多线程定时准确性测试 " + "="*20)
+        
+        try:
+            # 测试 PrecisionSleep 在多线程下的准确性
+            print("\n--- PrecisionSleep 多线程测试 (5个线程, 每线程1000次, 10ms) ---")
+            with PrecisionSleep():
+                num_threads = 5
+                iterations_per_thread = 1000
+                delay_ms = 10.0
+                
+                all_errors = []
+                errors_lock = threading.Lock()
+                
+                def thread_test():
+                    """每个线程独立执行准确性测试"""
+                    thread_errors = []
+                    for _ in range(iterations_per_thread):
+                        start_time = time.perf_counter()
+                        PrecisionSleep.sleep(delay_ms)
+                        end_time = time.perf_counter()
+                        
+                        actual_duration = (end_time - start_time) * 1000
+                        error = actual_duration - delay_ms
+                        thread_errors.append(error)
+                    
+                    with errors_lock:
+                        all_errors.extend(thread_errors)
+                
+                # 启动多个线程
+                threads = []
+                start_time = time.perf_counter()
+                for i in range(num_threads):
+                    t = threading.Thread(target=thread_test, name=f"TestThread-{i}")
+                    threads.append(t)
+                    t.start()
+                
+                # 等待所有线程完成
+                for t in threads:
+                    t.join()
+                
+                end_time = time.perf_counter()
+                
+                # 统计分析
+                total_iterations = len(all_errors)
+                avg_error = statistics.mean(all_errors)
+                min_error = min(all_errors)
+                max_error = max(all_errors)
+                std_dev = statistics.stdev(all_errors)
+                
+                # 创建精细化的误差分桶
+                bins = []
+                for i in range(10):
+                    bins.append((i * 0.1, (i + 1) * 0.1))
+                for i in range(1, 5):
+                    bins.append((i, i + 1))
+                
+                bin_counts = {f"{lower:.1f} ~ {upper:.1f}ms": 0 for lower, upper in bins}
+                bin_counts[">= 5.0ms"] = 0
+                within_1ms = 0
+                
+                for error in all_errors:
+                    abs_error = abs(error)
+                    if abs_error < 1.0:
+                        within_1ms += 1
+                    
+                    placed = False
+                    for lower, upper in bins:
+                        if lower <= abs_error < upper:
+                            bin_counts[f"{lower:.1f} ~ {upper:.1f}ms"] += 1
+                            placed = True
+                            break
+                    if not placed:
+                        bin_counts[">= 5.0ms"] += 1
+                
+                # 打印报告
+                print("-" * 60)
+                print(f"多线程测试报告: {num_threads} 个线程, 共 {total_iterations} 次迭代")
+                print(f"总耗时: {(end_time - start_time):.2f} 秒")
+                print(f"误差统计 (实际 - 目标 {delay_ms}ms):")
+                print(f"  - 平均值: {avg_error:+.4f} ms")
+                print(f"  - 最小值: {min_error:+.4f} ms")
+                print(f"  - 最大值: {max_error:+.4f} ms")
+                print(f"  - 标准差: {std_dev:.4f} ms")
+                print(f"\n误差在 1ms 以内: {within_1ms} 次 ({(within_1ms / total_iterations) * 100:.2f}%)")
+                print("\n误差分布 (绝对值):")
+                for bin_label, count in bin_counts.items():
+                    if count > 0:
+                        print(f"  - {bin_label}: {count} 次 ({(count / total_iterations) * 100:.2f}%)")
+                print("-" * 60)
+            
+            # 测试 ScheduledExecutor 在多线程下的准确性
+            print("\n--- ScheduledExecutor 多线程测试 (5个线程, 每线程1000次, 10ms) ---")
+            with ScheduledExecutor(thread_pool_size=8) as executor:
+                num_threads = 5
+                iterations_per_thread = 1000
+                delay_ms = 10.0
+                
+                all_errors = []
+                errors_lock = threading.Lock()
+                
+                def thread_test_executor():
+                    """每个线程独立执行准确性测试"""
+                    thread_errors = []
+                    for _ in range(iterations_per_thread):
+                        event = threading.Event()
+                        
+                        def periodic_task(task_id, user_data):
+                            event.set()
+                        
+                        start_time = time.perf_counter()
+                        task_id = executor.schedule_at_fixed_rate(periodic_task, delay_ms, delay_ms)
+                        event.wait()
+                        end_time = time.perf_counter()
+                        executor.cancel_task(task_id)
+                        
+                        actual_duration = (end_time - start_time) * 1000
+                        error = actual_duration - delay_ms
+                        thread_errors.append(error)
+                        event.clear()
+                    
+                    with errors_lock:
+                        all_errors.extend(thread_errors)
+                
+                # 启动多个线程
+                threads = []
+                start_time = time.perf_counter()
+                for i in range(num_threads):
+                    t = threading.Thread(target=thread_test_executor, name=f"ExecutorTestThread-{i}")
+                    threads.append(t)
+                    t.start()
+                
+                # 等待所有线程完成
+                for t in threads:
+                    t.join()
+                
+                end_time = time.perf_counter()
+                
+                # 统计分析（与上面相同的代码）
+                total_iterations = len(all_errors)
+                avg_error = statistics.mean(all_errors)
+                min_error = min(all_errors)
+                max_error = max(all_errors)
+                std_dev = statistics.stdev(all_errors)
+                
+                bins = []
+                for i in range(10):
+                    bins.append((i * 0.1, (i + 1) * 0.1))
+                for i in range(1, 5):
+                    bins.append((i, i + 1))
+                
+                bin_counts = {f"{lower:.1f} ~ {upper:.1f}ms": 0 for lower, upper in bins}
+                bin_counts[">= 5.0ms"] = 0
+                within_1ms = 0
+                
+                for error in all_errors:
+                    abs_error = abs(error)
+                    if abs_error < 1.0:
+                        within_1ms += 1
+                    
+                    placed = False
+                    for lower, upper in bins:
+                        if lower <= abs_error < upper:
+                            bin_counts[f"{lower:.1f} ~ {upper:.1f}ms"] += 1
+                            placed = True
+                            break
+                    if not placed:
+                        bin_counts[">= 5.0ms"] += 1
+                
+                print("-" * 60)
+                print(f"多线程测试报告: {num_threads} 个线程, 共 {total_iterations} 次迭代")
+                print(f"总耗时: {(end_time - start_time):.2f} 秒")
+                print(f"误差统计 (实际 - 目标 {delay_ms}ms):")
+                print(f"  - 平均值: {avg_error:+.4f} ms")
+                print(f"  - 最小值: {min_error:+.4f} ms")
+                print(f"  - 最大值: {max_error:+.4f} ms")
+                print(f"  - 标准差: {std_dev:.4f} ms")
+                print(f"\n误差在 1ms 以内: {within_1ms} 次 ({(within_1ms / total_iterations) * 100:.2f}%)")
+                print("\n误差分布 (绝对值):")
+                for bin_label, count in bin_counts.items():
+                    if count > 0:
+                        print(f"  - {bin_label}: {count} 次 ({(count / total_iterations) * 100:.2f}%)")
+                print("-" * 60)
+        
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"多线程测试期间出错: {e}")
+        print("\n" + "="*20 + " 多线程定时准确性测试结束 " + "="*20)
+
+    def test_multi_task_accuracy():
+        """测试多任务场景下的定时准确性（100个并发任务）。"""
+        print("\n" + "="*20 + " 开始多任务定时准确性测试 " + "="*20)
+        
+        try:
+            print("\n--- ScheduledExecutor 多任务测试 (100个并发周期性任务, 10ms周期, 运行5秒) ---")
+            with ScheduledExecutor(thread_pool_size=8) as executor:
+                num_tasks = 100
+                period_ms = 10.0
+                test_duration_s = 5.0
+                
+                # 用于记录每个任务的执行时间
+                task_data = {}
+                data_lock = threading.Lock()
+                
+                def create_periodic_task(task_index):
+                    """为每个任务创建一个独立的回调函数"""
+                    def task_callback(task_id, user_data):
+                        current_time = time.perf_counter()
+                        with data_lock:
+                            if task_index not in task_data:
+                                task_data[task_index] = {
+                                    'timestamps': [],
+                                    'start_time': current_time
+                                }
+                            task_data[task_index]['timestamps'].append(current_time)
+                    return task_callback
+                
+                # 启动100个周期性任务
+                print(f"  正在启动 {num_tasks} 个周期性任务...")
+                task_ids = []
+                start_time = time.perf_counter()
+                
+                for i in range(num_tasks):
+                    task_callback = create_periodic_task(i)
+                    tid = executor.schedule_at_fixed_rate(task_callback, 0, period_ms)
+                    task_ids.append(tid)
+                
+                print(f"  所有任务已启动，运行 {test_duration_s} 秒...")
+                time.sleep(test_duration_s)
+                
+                # 停止所有任务
+                print("  正在停止所有任务...")
+                for tid in task_ids:
+                    executor.cancel_task(tid)
+                
+                end_time = time.perf_counter()
+                time.sleep(0.1)  # 等待最后的回调完成
+                
+                # 分析结果
+                print("\n  分析任务执行数据...")
+                all_errors = []
+                total_executions = 0
+                
+                for task_index, data in task_data.items():
+                    timestamps = data['timestamps']
+                    if len(timestamps) < 2:
+                        continue
+                    
+                    # 计算每次执行之间的时间间隔
+                    for i in range(1, len(timestamps)):
+                        interval = (timestamps[i] - timestamps[i-1]) * 1000  # 转换为毫秒
+                        error = interval - period_ms
+                        all_errors.append(error)
+                    
+                    total_executions += len(timestamps)
+                
+                if not all_errors:
+                    print("  [警告] 没有收集到足够的数据")
+                    return
+                
+                # 统计分析
+                avg_error = statistics.mean(all_errors)
+                min_error = min(all_errors)
+                max_error = max(all_errors)
+                std_dev = statistics.stdev(all_errors)
+                
+                # 创建精细化的误差分桶
+                bins = []
+                for i in range(10):
+                    bins.append((i * 0.1, (i + 1) * 0.1))
+                for i in range(1, 5):
+                    bins.append((i, i + 1))
+                
+                bin_counts = {f"{lower:.1f} ~ {upper:.1f}ms": 0 for lower, upper in bins}
+                bin_counts[">= 5.0ms"] = 0
+                within_1ms = 0
+                
+                for error in all_errors:
+                    abs_error = abs(error)
+                    if abs_error < 1.0:
+                        within_1ms += 1
+                    
+                    placed = False
+                    for lower, upper in bins:
+                        if lower <= abs_error < upper:
+                            bin_counts[f"{lower:.1f} ~ {upper:.1f}ms"] += 1
+                            placed = True
+                            break
+                    if not placed:
+                        bin_counts[">= 5.0ms"] += 1
+                
+                # 打印报告
+                print("-" * 60)
+                print(f"多任务测试报告: {num_tasks} 个并发任务")
+                print(f"测试时长: {test_duration_s} 秒")
+                print(f"总执行次数: {total_executions}")
+                print(f"分析的时间间隔: {len(all_errors)} 个")
+                print(f"平均每个任务执行: {total_executions / num_tasks:.1f} 次")
+                print(f"\n误差统计 (实际间隔 - 目标 {period_ms}ms):")
+                print(f"  - 平均值: {avg_error:+.4f} ms")
+                print(f"  - 最小值: {min_error:+.4f} ms")
+                print(f"  - 最大值: {max_error:+.4f} ms")
+                print(f"  - 标准差: {std_dev:.4f} ms")
+                print(f"\n误差在 1ms 以内: {within_1ms} 次 ({(within_1ms / len(all_errors)) * 100:.2f}%)")
+                print("\n误差分布 (绝对值):")
+                for bin_label, count in bin_counts.items():
+                    if count > 0:
+                        print(f"  - {bin_label}: {count} 次 ({(count / len(all_errors)) * 100:.2f}%)")
+                print("-" * 60)
+        
+        except (FileNotFoundError, RuntimeError) as e:
+            print(f"多任务测试期间出错: {e}")
+        print("\n" + "="*20 + " 多任务定时准确性测试结束 " + "="*20)
+
+
+    # 运行所有测试
+    print("\n" + "="*50)
+    print("  precision_tools 综合测试套件")
+    print("="*50)
+    
+    test_precision_sleep_accuracy()
+    test_scheduled_executor_accuracy()
+    test_multithreaded_accuracy()
+    test_multi_task_accuracy()
+    test_scheduled_executor_features()
+    
+    print("\n" + "="*50)
+    print("  所有测试已完成")
+    print("="*50)

@@ -142,82 +142,104 @@ void ScheduledExecutor::workerThread() {
     // 初始化当前线程的高精度定时器
     PrecisionSleep::ensureThreadInitialized();
 
+    // 批量处理配置：单线程和多线程使用不同的窗口大小
+    const bool isSingleThreaded = (threadPoolSize_ == 1);
+    // 单线程：100us窗口，多线程：50us窗口（避免一个线程拿走太多任务）
+    const long long batchWindowUs = isSingleThreaded ? 150 : 100;
+    // 多线程场景下每次最多取的任务数（避免饥饿）
+    const size_t maxBatchSize = isSingleThreaded ? SIZE_MAX : 10;
+
     while (!shutdown_.load()) {
         std::unique_lock<std::mutex> lock(queueMutex_);
 
-        // 等待任务或关闭信号
-        if (taskQueue_.empty()) {
-            condition_.wait(lock, [this] {
-                return shutdown_.load() || !taskQueue_.empty();
-            });
+        // 等待直到有任务或收到关闭信号
+        condition_.wait(lock, [this] {
+            return shutdown_.load() || !taskQueue_.empty();
+        });
 
-            if (shutdown_.load()) {
-                break;
-            }
+        if (shutdown_.load()) {
+            break;
         }
 
+        // 再次检查队列，因为可能是被唤醒但没有任务
         if (taskQueue_.empty()) {
             continue;
         }
 
-        // 获取最早要执行的任务
+        // 查看最早的任务，但不取出
         ScheduledTask task = taskQueue_.top();
-
         auto now = std::chrono::steady_clock::now();
 
         if (task.executeTime > now) {
-            // 任务还没到执行时间，使用 PrecisionSleep 进行高精度等待
-            auto waitTime = std::chrono::duration_cast<std::chrono::microseconds>(task.executeTime - now).count();
-            double waitTimeMs = waitTime / 1000.0;
+            // 任务还没到执行时间，计算剩余时间
+            auto waitTime = std::chrono::duration_cast<std::chrono::microseconds>(task.executeTime - now);
 
-            // 如果等待时间过短或为负，立即执行
-            if (waitTimeMs <= 0.0) {
+            // 如果剩余时间小于 ~200us，则不再调用 PrecisionSleep，直接进入下一轮循环，让精确自旋来完成
+            if (waitTime.count() > 200) {
+                lock.unlock();
+                PrecisionSleep::sleep(waitTime.count() / 1000.0);
+                // 等待结束后，重新循环以重新获取锁和验证任务
                 continue;
             }
+        }
 
-            // 释放锁，允许其他线程操作队列
-            lock.unlock();
-
-            // 直接使用 PrecisionSleep 等待完整时间
-            // 不分段检查，避免频繁的锁竞争
-            PrecisionSleep::sleep(waitTimeMs);
-
+        // 再取一次当前时间，防止上面的逻辑导致过多延迟
+        now = std::chrono::steady_clock::now();
+        if (task.executeTime > now) {
+            // 仍未到执行时间，继续下一轮
             continue;
         }
 
-        // 时间到了，取出任务
-        taskQueue_.pop();
+        // 批量取出时间相近的到期任务（单线程和多线程都启用）
+        std::vector<ScheduledTask> dueTasks;
+        auto batchThreshold = now + std::chrono::microseconds(batchWindowUs);
 
-        // 如果任务已取消，跳过
-        if (task.isCancelled) {
-            continue;
+        while (!taskQueue_.empty() && dueTasks.size() < maxBatchSize) {
+            const auto& t = taskQueue_.top();
+            // 只取已经到期且在时间窗口内的任务
+            if (t.executeTime > batchThreshold) {
+                break;
+            }
+            dueTasks.push_back(t);
+            taskQueue_.pop();
         }
 
-        // 如果是周期性任务，立即重新加入队列（减少延迟）
-        if (task.periodMs > 0.0) {
-            ScheduledTask nextTask = task;
-            // 使用原始的执行时间加上周期，而不是当前时间，避免累积误差
-            // 使用微秒精度计算，支持浮点数周期
-            auto periodMicros = static_cast<long long>(task.periodMs * 1000.0);
-            nextTask.executeTime = task.executeTime + std::chrono::microseconds(periodMicros);
-            taskQueue_.push(nextTask);
-            // 通知其他线程可能有新的最早任务
+        // 如果成功取到了任务，在多线程场景下通知其他线程可能有更多任务
+        if (!isSingleThreaded && !taskQueue_.empty()) {
             condition_.notify_one();
         }
 
-        // 释放锁并执行任务
+        // 释放锁并批量执行任务
         lock.unlock();
 
-        try {
-            task.callback(task.taskId);  // 传入任务ID作为参数
-        } catch (const std::exception& e) {
-            std::cerr << "Exception in scheduled task: " << e.what() << std::endl;
-        } catch (...) {
-            std::cerr << "Unknown exception in scheduled task" << std::endl;
+        for (auto& dueTask : dueTasks) {
+            // 如果任务已取消，则跳过
+            if (dueTask.isCancelled) {
+                continue;
+            }
+
+            try {
+                dueTask.callback(dueTask.taskId);  // 传入任务ID作为参数
+            } catch (const std::exception& e) {
+                std::cerr << "Exception in scheduled task: " << e.what() << std::endl;
+            } catch (...) {
+                std::cerr << "Unknown exception in scheduled task" << std::endl;
+            }
+
+            // 任务执行后，如果是周期性任务，则重新计算并入队
+            if (dueTask.periodMs > 0.0 && !dueTask.isCancelled) {
+                ScheduledTask nextTask = dueTask;
+                auto periodMicros = static_cast<long long>(dueTask.periodMs * 1000.0);
+                // 关键：下一次执行时间基于上一次的理论执行时间计算，避免误差累积
+                nextTask.executeTime = dueTask.executeTime + std::chrono::microseconds(periodMicros);
+
+                std::lock_guard<std::mutex> relock(queueMutex_);
+                taskQueue_.push(nextTask);
+                condition_.notify_one();
+            }
         }
     }
 
     // 清理当前线程
     PrecisionSleep::cleanupThread();
 }
-
